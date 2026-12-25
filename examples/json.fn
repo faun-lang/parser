@@ -2,6 +2,8 @@
 
 package {uses: {parser: "../src/parser"}}
 
+export {document, Json.*}
+
 import parser {parse, Input, Parsed, Failure}
 
 Json : [
