@@ -1,0 +1,677 @@
+# Parses text with small functions that combine into larger ones.
+#
+# A parser is a function from an `Input` to `Parsed(a)`: a value and the
+# input after it, or a `Failure`. Steps in a row are lines joined by `?`, so
+# only choice and repetition need a combinator:
+#
+# ```ruby
+# point : Input -> Parsed({x: Int, y: Int})
+# point(input) -> (
+#   (x, input) = input.token("(")?.int()?
+#   (y, input) = input.token(",")?.int()?
+#   Ok(({x, y}, input.token(")")?))
+# )
+# expect parse("(3,-4)", point) == Ok({x: 3, y: -4})
+# ```
+#
+# A choice or a repetition moves on only from a parser that failed before it
+# read anything. One that fails later has found a mistake in the text, and
+# its failure is the result. Use `Input.attempt` to move on all the same.
+
+package {}
+
+export {
+  # Running a parser
+  parse,
+  parse_bytes,
+  ParseError,
+  # Writing a parser
+  Input,
+  Parsed,
+  Choice,
+  Failure,
+}
+
+# Parses the whole of a text, or returns a `ParseError` that says what was
+# expected and where.
+#
+# Text left over after the parser is an error.
+parse : (Str, Input -> Parsed(a)) -> Result(a, ParseError)
+parse(text, parser) -> parse_bytes(text.to_utf8(), parser)
+expect parse("42", Input.nat) == Ok(42)
+expect parse("42 ", Input.nat).map_error(.message())
+  == Error("expected the end of the input at line 1, column 3")
+
+# Parses the whole of a list of bytes, which need not be UTF-8.
+parse_bytes : (List(U8), Input -> Parsed(a)) -> Result(a, ParseError)
+parse_bytes(bytes, parser) -> parser(Input.of_bytes(bytes))
+  .try_map(|(value, input)| input.end().map(|_| value))
+  .map_error(|failure| located(failure, bytes))
+expect parse_bytes([0, 255], .take(2)) == Ok([0, 255])
+
+# Why a text could not be parsed, and where.
+ParseError : {problem: Problem, line: Nat, column: Nat}.(
+  # Describes the error in words, with its line and column.
+  message : ParseError -> Str
+  message(ParseError({problem, line, column})) ->
+    "${problem_message(problem)} at line ${line}, column ${column}"
+  expect parse("1,\nx", .many_separated(Input.nat, .token(",\n"))).map_error(.message())
+    == Error("expected a number at line 2, column 1")
+
+  # Returns the line of the error, counted from one.
+  line : ParseError -> Nat
+  line(error) -> error.line
+
+  # Returns the column of the error, in characters counted from one.
+  column : ParseError -> Nat
+  column(error) -> error.column
+
+  # Returns whether two errors have the same problem at the same place.
+  equals : (ParseError, ParseError) -> Bool
+
+  # Returns the error as Faun writes a value. See `message` for its text.
+  inspect : ParseError -> Str
+)
+
+# A value and the input after it, or why there is none.
+Parsed(a) = Result((a, Input), Failure)
+
+# The bytes left to parse.
+#
+# An input never changes, so an earlier one is still there to parse again or
+# to report an error at.
+Input : {rest: List(U8), missed: List(Expectation)}.(
+  # Starts at the first of the bytes.
+  #
+  # See also `parse`, which also requires that the parser reads them all.
+  of_bytes : List(U8) -> Input
+  of_bytes(bytes) -> Input({rest: bytes, missed: []})
+
+  # Returns the bytes left to parse.
+  rest : Input -> List(U8)
+  rest(input) -> input.rest
+  expect parse("ab", |input| Ok((input.rest(), input.token("ab")?))) == Ok(['a', 'b'])
+
+  # Returns the bytes from this input to a later one.
+  bytes_until : (Input, Input) -> List(U8)
+  bytes_until(start, stop) -> start.rest.keep(start.rest.size() - stop.rest.size())
+  expect parse("-12", |start| (
+    (_, input) = start.int()?
+    Ok((start.bytes_until(input), input))
+  )) == Ok(['-', '1', '2'])
+
+  # Skips the given text, or fails when something else comes next.
+  token : (Input, Str) -> Result(Input, Failure)
+  token(input, text) -> (
+    after = after_text(input.rest, text).set_error(missing(input, Text(text)))?
+    Ok(of_bytes(after))
+  )
+  expect parse("<7>", |input| (
+    (value, input) = input.token("<")?.nat()?
+    Ok((value, input.token(">")?))
+  )) == Ok(7)
+
+  # Skips the given word, or fails when something else comes next or the word
+  # continues with an ASCII letter, a digit or an underscore.
+  keyword : (Input, Str) -> Result(Input, Failure)
+  keyword(input, word) -> (
+    after = input.token(word)?
+    after.rest is [next, *] & is_word_byte(next) else return Ok(after)
+    Error(missing(input, Text(word)))
+  )
+  expect parse("let", .keyword("let").map(|input| ({}, input))).is_ok()
+  expect parse("letter", .keyword("let").map(|input| ({}, input))).is_error()
+
+  # Skips the first text of the list that comes next and returns the value
+  # beside it.
+  #
+  # Put a longer text before one it starts with, as `<=` before `<`.
+  one_of : (Input, List((Str, a))) -> Parsed(a)
+  one_of(input, choices) -> first_text(choices, input)
+  expect parse("no", .one_of([("yes", True), ("no", False)])) == Ok(False)
+  expect parse("on", .one_of([("yes", True), ("no", False)])).map_error(.message())
+    == Error("expected `yes` or `no` at line 1, column 1")
+
+  # Skips spaces, tabs and line breaks, if there are any.
+  spaces : Input -> Input
+  spaces(input) -> input.skip_while(is_space)
+  expect parse(" \n7", |input| input.spaces().nat()) == Ok(7)
+
+  # Skips the longest run of bytes that pass the test, which may be empty.
+  skip_while : (Input, U8 -> Bool) -> Input
+  skip_while(input, test) -> moved_to(input, input.rest.drop_while(test))
+
+  # Reads the longest run of bytes that pass the test, which may be empty.
+  #
+  # See also `take_one_or_more`, which fails on an empty run.
+  take_while : (Input, U8 -> Bool) -> (List(U8), Input)
+  take_while(input, test) -> (
+    found = input.rest.keep_while(test)
+    (found, moved_to(input, input.rest.drop(found.size())))
+  )
+
+  # Reads the longest run of bytes that pass the test, or fails when the first
+  # does not.
+  #
+  # The name says what was expected, as in `"a digit"`.
+  take_one_or_more : (Input, U8 -> Bool, Str) -> Parsed(List(U8))
+  take_one_or_more(input, test, name) -> (
+    (found, after) = input.take_while(test)
+    !found.is_empty() else return Error(input.expected(name))
+    Ok((found, after))
+  )
+  expect parse("ab", .take_one_or_more(.is_ascii_letter(), "a letter"))
+    == Ok(['a', 'b'])
+  expect parse("7", .take_one_or_more(.is_ascii_letter(), "a letter")).map_error(
+    .message()
+  ) == Error("expected a letter at line 1, column 1")
+
+  # Reads one byte if it passes the test.
+  #
+  # The name says what was expected, as in `"a digit"`.
+  take_if : (Input, U8 -> Bool, Str) -> Parsed(U8)
+  take_if(input, test, name) -> input.rest is (
+    [byte, *rest] if test(byte) then Ok((byte, of_bytes(rest)))
+    _ then Error(input.expected(name))
+  )
+
+  # Reads a number of bytes, or fails when fewer are left.
+  take : (Input, Nat) -> Parsed(List(U8))
+  take(input, count) -> (
+    count <= input.rest.size() else return Error(input.expected("${count} bytes"))
+    Ok((input.rest.keep(count), moved_to(input, input.rest.drop(count))))
+  )
+  expect parse("abc", .take(3)) == Ok(['a', 'b', 'c'])
+  expect parse("abc", .take(4)).is_error()
+
+  # Reads a natural number in decimal digits.
+  nat : Input -> Parsed(Nat)
+  nat(input) -> (
+    (digits, after) = input.take_while(.is_ascii_digit())
+    value = Nat.from_utf8(digits).set_error(input.expected("a number"))?
+    Ok((value, after))
+  )
+  expect parse("007", Input.nat) == Ok(7)
+  expect parse("-7", Input.nat).map_error(.message())
+    == Error("expected a number at line 1, column 1")
+
+  # Reads an integer in decimal digits, after a `-` if it is negative.
+  int : Input -> Parsed(Int)
+  int(input) -> (
+    end = after_digits(after_minus(input)).set_error(input.expected("an integer"))?
+    value = Int.from_utf8(input.bytes_until(end)).set_error(input.expected(
+      "an integer"
+    ))?
+    Ok((value, end))
+  )
+  expect parse("-12", Input.int) == Ok(-12)
+  expect parse("+12", Input.int).map_error(.message())
+    == Error("expected an integer at line 1, column 1")
+
+  # Reads a decimal number as the nearest `F64`.
+  #
+  # A `-`, a fraction and an exponent are optional. A point or an `e` with no
+  # digits after it is left unread.
+  f64 : Input -> Parsed(F64)
+  f64(input) -> (
+    whole = after_digits(after_minus(input)).set_error(input.expected("a number"))?
+    end = after_fraction(whole).ok_or(whole)
+    end = after_exponent(end).ok_or(end)
+    value = F64.from_utf8(input.bytes_until(end)).set_error(input.expected("a number"))?
+    Ok((value, end))
+  )
+  expect parse("-2.5e3", Input.f64) == Ok(-2500.0)
+  expect parse("3", Input.f64) == Ok(3.0)
+  expect parse("3.", Input.f64).map_error(.message())
+    == Error("expected the end of the input at line 1, column 2")
+
+  # Succeeds at the end of the input and fails before it.
+  end : Input -> Result(Input, Failure)
+  end(input) -> if input.rest.is_empty() then Ok(input) else Error(missing(input, End))
+
+  # Tries a parser as the first of several.
+  #
+  # Add the others with `Choice.or_else` and end with `Choice.result`.
+  choose : (Input, Input -> Parsed(a)) -> Choice(a)
+  choose(input, parser) -> tried(input, parser(input))
+  expect parse("none", |input|
+    input.choose(Input.nat).or_else(.one_of([("none", 0)])).result()
+  ) == Ok(0)
+
+  # Runs a parser if it can start here, or returns `Error(Missing)` when it
+  # fails before it reads anything.
+  optional : (Input, Input -> Parsed(a)) -> Parsed(Result(a, [Missing]))
+  optional(input, parser) -> parser(input) is (
+    Ok((value, after)) then Ok((Ok(value), after))
+    Error(failure) if has_read(failure, input) then Error(failure)
+    Error(failure) then Ok((Error(Missing), with_missed(input, failure)))
+  )
+  expect parse("5", .optional(Input.nat)) == Ok(Ok(5))
+  expect parse("", .optional(Input.nat)) == Ok(Error(Missing))
+
+  # Runs a parser until it fails before it reads anything, and returns the
+  # values in order.
+  #
+  # Also ends when the parser succeeds without reading, and leaves out that
+  # value, as every repetition here does. See also `one_or_more`.
+  many : (Input, Input -> Parsed(a)) -> Parsed(List(a))
+  many(input, parser) -> many_after([], input, parser)
+  expect parse("a1b2", .many(letter_and_digit)) == Ok(["a1", "b2"])
+  expect parse("", .many(letter_and_digit)) == Ok([])
+  expect parse("a1b", .many(letter_and_digit)).map_error(.message())
+    == Error("expected a digit at line 1, column 4")
+
+  # Runs a parser as `many` does, but fails when it cannot start once.
+  one_or_more : (Input, Input -> Parsed(a)) -> Parsed(List(a))
+  one_or_more(input, parser) -> (
+    (value, after) = parser(input)?
+    many_after([value], after, parser)
+  )
+
+  # Reads values with a separator between each two.
+  #
+  # A separator must be followed by a value. See also `many_ended`, which
+  # allows one at the end.
+  many_separated :
+    (Input, Input -> Parsed(a), Input -> Result(Input, Failure)) -> Parsed(List(a))
+  many_separated(input, parser, separator) -> (
+    (first, after) = input.optional(parser)?
+    first is Ok(value) else return Ok(([], after))
+    separated_after([value], after, parser, separator)
+  )
+  expect parse("1,2", .many_separated(Input.nat, .token(","))) == Ok([1, 2])
+  expect parse("", .many_separated(Input.nat, .token(","))) == Ok([])
+  expect parse("1,", .many_separated(Input.nat, .token(","))).map_error(.message())
+    == Error("expected a number at line 1, column 3")
+
+  # Reads values as `many_separated` does, but fails when there is none.
+  one_or_more_separated :
+    (Input, Input -> Parsed(a), Input -> Result(Input, Failure)) -> Parsed(List(a))
+  one_or_more_separated(input, parser, separator) -> (
+    (value, after) = parser(input)?
+    separated_after([value], after, parser, separator)
+  )
+
+  # Reads values with a separator after each, which the last may leave out.
+  many_ended :
+    (Input, Input -> Parsed(a), Input -> Result(Input, Failure)) -> Parsed(List(a))
+  many_ended(input, parser, separator) -> ended_after([], input, parser, separator)
+  expect parse("1,2,", .many_ended(Input.nat, .token(","))) == Ok([1, 2])
+  expect parse("1,2", .many_ended(Input.nat, .token(","))) == Ok([1, 2])
+  expect parse(",", .many_ended(Input.nat, .token(","))).is_error()
+
+  # Reads operands with an operator between each two and combines them from the
+  # left.
+  #
+  # `combine` is passed the operator, the value so far and the next operand.
+  # See also `chain_right`.
+  chain_left :
+    (Input, Input -> Parsed(a), Input -> Parsed(op), (op, a, a) -> a) -> Parsed(a)
+  chain_left(input, operand, operator, combine) -> (
+    (value, after) = operand(input)?
+    chain_after(value, after, operand, operator, combine)
+  )
+  expect parse("9-4-3", .chain_left(Input.int, minus, |_, x, y| x - y)) == Ok(2)
+
+  # Reads operands with an operator between each two and combines them from the
+  # right.
+  chain_right :
+    (Input, Input -> Parsed(a), Input -> Parsed(op), (op, a, a) -> a) -> Parsed(a)
+  chain_right(input, operand, operator, combine) -> (
+    (value, after) = operand(input)?
+    (found, after) = after.optional(operator)?
+    found is Ok(operation) else return Ok((value, after))
+    (right, end) = after.chain_right(operand, operator, combine)?
+    Ok((combine(operation, value, right), end))
+  )
+  expect parse("9-4-3", .chain_right(Input.int, minus, |_, x, y| x - y)) == Ok(8)
+
+  # Runs a parser so that a choice or a repetition moves on from any failure,
+  # even one after it has read something.
+  #
+  # The error is less precise, so prefer to read what the choices share before
+  # choosing.
+  attempt : (Input, Input -> Parsed(a)) -> Parsed(a)
+  attempt(input, parser) -> parser(input).map_error(|failure|
+    Failure({reach: Reading(input.rest.size()), *failure})
+  )
+  expect parse("a", |input|
+    input
+      .choose(.attempt(letter_and_digit))
+      .or_else(.take(1).map(|(_, after)| ("a letter", after)))
+      .result()
+  ) == Ok("a letter")
+
+  # Runs a parser and names what was expected if it fails before it reads
+  # anything.
+  label : (Input, Input -> Parsed(a), Str) -> Parsed(a)
+  label(input, parser, name) -> parser(input).map_error(|failure|
+    if has_read(failure, input) then failure else input.expected(name)
+  )
+  expect parse("?", .label(letter_and_digit, "a cell")).map_error(.message())
+    == Error("expected a cell at line 1, column 1")
+
+  # Returns the failure to find something here, such as `"a name"`.
+  #
+  # A choice or a repetition that starts here moves on from it. See also
+  # `rejected`.
+  expected : (Input, Str) -> Failure
+  expected(input, name) -> missing(input, Named(name))
+
+  # Returns a failure at this input with a message of its own, for text that
+  # has the right form and is wrong.
+  #
+  # A choice or a repetition does not move on from it.
+  rejected : (Input, Str) -> Failure
+  rejected(input, message) ->
+    Failure({problem: Rejected(message), left: input.rest.size(), reach: Final})
+  expect parse("300", |input| (
+    (value, after) = input.nat()?
+    byte = U8.from_nat(value).set_error(input.rejected("${value} is not a byte"))?
+    Ok((byte, after))
+  )).map_error(.message()) == Error("300 is not a byte at line 1, column 1")
+)
+
+# Alternatives tried in order at one input.
+#
+# ```ruby
+# value : Input -> Parsed(Value)
+# value(input) -> input.choose(number).or_else(name).or_else(group).result()
+# ```
+Choice(a) : [Chosen(Parsed(a)), Open(Input, Failure)].(
+  # Tries a parser if those before it failed before they read anything.
+  or_else : (Choice(a), Input -> Parsed(a)) -> Choice(a)
+  or_else(Chosen(parsed), _) -> Chosen(parsed)
+  or_else(Open(input, failure), parser) -> tried(input, parser(input)) is (
+    Open(_, other) then Open(input, joined(failure, other))
+    chosen then chosen
+  )
+
+  # Returns what the first parser that could start here returned, or a failure
+  # that lists what each expected.
+  result : Choice(a) -> Parsed(a)
+  result(Chosen(parsed)) -> parsed
+  result(Open(_, failure)) -> Error(failure)
+  expect parse("?", |input|
+    input.choose(Input.nat).or_else(.one_of([("all", 100), ("none", 0)])).result()
+  ).map_error(.message()) == Error(
+    "expected a number, `all` or `none` at line 1, column 1"
+  )
+)
+
+# Why a parser failed.
+#
+# `Input.expected` and `Input.rejected` return one, and `parse` turns it into a
+# `ParseError`.
+Failure : {problem: Problem, left: Nat, reach: Reach}
+
+# What a failed parser had read: `Reading` holds the number of bytes that were
+# left where it started. No choice moves on from `Final`.
+Reach : [Reading(Nat), Final]
+
+Problem : [Expected(List(Expectation)), Rejected(Str)].(
+  equals : (Problem, Problem) -> Bool
+  inspect : Problem -> Str
+)
+
+Expectation : [Text(Str), Named(Str), End].(
+  equals : (Expectation, Expectation) -> Bool
+  inspect : Expectation -> Str
+)
+
+located : (Failure, List(U8)) -> ParseError
+located(Failure({problem, left, *}), bytes) -> (
+  read = bytes.keep(bytes.size() - left)
+  line = read.count(|byte| byte == '\n') + 1
+  last = read.fold(0, |column, byte|
+    if byte == '\n' then 0
+    if is_continuation(byte) then column
+    else column + 1
+  )
+  ParseError({problem, line, column: last + 1})
+)
+
+problem_message : Problem -> Str
+problem_message(Rejected(message)) -> message
+problem_message(Expected(names)) -> (
+  written = names
+    .fold([], |seen, name| if seen.contains(name) then seen else seen.append(name))
+    .map(expectation_message)
+  "expected ${alternatives(written)}"
+)
+
+expectation_message : Expectation -> Str
+expectation_message(Text(text)) -> "`${text}`".split("\n").join("\\n")
+expectation_message(Named(name)) -> name
+expectation_message(End) -> "the end of the input"
+
+alternatives : List(Str) -> Str
+alternatives([*names, before, last]) -> (
+  listed = [*names, before].join(", ")
+  "${listed} or ${last}"
+)
+alternatives(names) -> names.join(", ")
+
+# The input after some of it was skipped. What was missed at a place still
+# describes it when nothing was skipped.
+moved_to : (Input, List(U8)) -> Input
+moved_to(input, rest) ->
+  if rest.size() == input.rest.size() then input else Input.of_bytes(rest)
+
+# The failure to find something, with what else was missed at this place.
+missing : (Input, Expectation) -> Failure
+missing(input, name) -> (
+  left = input.rest.size()
+  Failure({problem: Expected(input.missed.append(name)), left, reach: Reading(left)})
+)
+
+# The input a choice or a repetition continues from after a failure.
+with_missed : (Input, Failure) -> Input
+with_missed(input, Failure({problem: Expected(names), left, *}))
+  if left == input.rest.size() then Input({missed: names, *input})
+with_missed(input, _) -> input
+
+has_read : (Failure, Input) -> Bool
+has_read(Failure({reach: Final, *}), _) -> True
+has_read(Failure({reach: Reading(left), *}), input) -> left < input.rest.size()
+
+# The failure further into the text, or both where they are at one place.
+joined : (Failure, Failure) -> Failure
+joined(first, second)
+  if first.left < second.left then first
+  if second.left < first.left then second
+joined(
+  Failure({problem: Expected(names), left, reach}),
+  Failure({problem: Expected(others), *}),
+) -> Failure({problem: Expected(names.concat(others)), left, reach})
+joined(_, second) -> second
+
+tried : (Input, Parsed(a)) -> Choice(a)
+tried(input, Error(failure)) if !has_read(failure, input) then Open(input, failure)
+tried(_, parsed) -> Chosen(parsed)
+
+many_after : (List(a), Input, Input -> Parsed(a)) -> Parsed(List(a))
+many_after(values, input, parser) -> parser(input) is (
+  Ok((value, after)) if after.rest.size() < input.rest.size() then
+    many_after(values.append(value), after, parser)
+  Ok(_) then Ok((values, input))
+  Error(failure) if has_read(failure, input) then Error(failure)
+  Error(failure) then Ok((values, with_missed(input, failure)))
+)
+
+separated_after : (
+  List(a), Input, Input -> Parsed(a), Input -> Result(Input, Failure)
+) -> Parsed(List(a))
+separated_after(values, start, parser, separator) -> (
+  (found, input) = start.optional(|at| separator(at).map(|after| ({}, after)))?
+  found.is_ok() else return Ok((values, input))
+  (value, after) = parser(input)?
+  after.rest.size() < start.rest.size() else return Ok((values, start))
+  separated_after(values.append(value), after, parser, separator)
+)
+
+ended_after : (List(a), Input, Input -> Parsed(a), Input -> Result(Input, Failure)) ->
+  Parsed(List(a))
+ended_after(values, start, parser, separator) -> (
+  (found, input) = start.optional(parser)?
+  found is Ok(value) else return Ok((values, input))
+  values = values.append(value)
+  (ended, input) = input.optional(|at| separator(at).map(|after| ({}, after)))?
+  ended.is_ok() & input.rest.size() < start.rest.size() else return Ok((values, input))
+  ended_after(values, input, parser, separator)
+)
+
+chain_after :
+  (a, Input, Input -> Parsed(a), Input -> Parsed(op), (op, a, a) -> a) -> Parsed(a)
+chain_after(value, start, operand, operator, combine) -> (
+  (found, input) = start.optional(operator)?
+  found is Ok(operation) else return Ok((value, input))
+  (right, after) = operand(input)?
+  after.rest.size() < start.rest.size() else return Ok((value, start))
+  chain_after(combine(operation, value, right), after, operand, operator, combine)
+)
+
+# The bytes after a text that they start with.
+after_text : (List(U8), Str) -> Result(List(U8), [Missing])
+after_text(bytes, text) -> (
+  size = text.size()
+  bytes.keep(size) == text.to_utf8() else return Error(Missing)
+  Ok(bytes.drop(size))
+)
+
+first_text : (List((Str, a)), Input) -> Parsed(a)
+first_text(choices, input) -> (
+  choices.find(|(text, _)| after_text(input.rest, text).is_ok()) is Ok((text, value))
+    else return Error(none_of(choices, input))
+  Ok((value, input.token(text)?))
+)
+
+none_of : (List((Str, a)), Input) -> Failure
+none_of(choices, input) -> (
+  left = input.rest.size()
+  names = choices.map(|(text, _)| Text(text))
+  Failure({problem: Expected(input.missed.concat(names)), left, reach: Reading(left)})
+)
+
+after_minus : Input -> Input
+after_minus(input) -> input.token("-").ok_or(input)
+
+after_digits : Input -> Result(Input, Failure)
+after_digits(input) ->
+  input.take_one_or_more(.is_ascii_digit(), "a digit").map(|(_, end)| end)
+
+after_fraction : Input -> Result(Input, Failure)
+after_fraction(input) -> after_digits(input.token(".")?)
+
+after_exponent : Input -> Result(Input, Failure)
+after_exponent(input) -> (
+  (_, input) = input.take_if(|byte| byte == 'e' | byte == 'E', "an exponent")?
+  (_, input) = input.optional(.take_if(|byte| byte == '-' | byte == '+', "a sign"))?
+  after_digits(input)
+)
+
+is_space : U8 -> Bool
+is_space(byte) -> byte is (' ' | '\t' | '\n' | '\r')
+
+is_word_byte : U8 -> Bool
+is_word_byte(byte) -> byte.is_ascii_letter() | byte.is_ascii_digit() | byte == '_'
+
+is_continuation : U8 -> Bool
+is_continuation(byte) -> 0x80 <= byte & byte < 0xc0
+
+letter_and_digit : Input -> Parsed(Str)
+letter_and_digit(input) -> (
+  (_, end) = input.take_if(.is_ascii_letter(), "a letter")?
+  (_, end) = end.take_if(.is_ascii_digit(), "a digit")?
+  Ok((Str.from_utf8(input.bytes_until(end)).ok_or(""), end))
+)
+
+minus : Input -> Parsed({})
+minus(input) -> input.token("-").map(|after| ({}, after))
+
+message : (Str, Input -> Parsed(a)) -> Str
+message(text, parser) -> parse(text, parser) is (
+  Ok(_) then "no error"
+  Error(error) then error.message()
+)
+
+nats : Input -> Parsed(List(Nat))
+nats(input) -> (
+  (values, input) = input.token("[")?.many_separated(Input.nat, .token(","))?
+  Ok((values, input.token("]")?))
+)
+
+# A failure names everything that could have come at its place, once.
+expect message("[1 2]", nats) == "expected `,` or `]` at line 1, column 3"
+expect message("[x]", nats) == "expected a number or `]` at line 1, column 2"
+expect message("[1,]", nats) == "expected a number at line 1, column 4"
+expect message("[1", nats) == "expected `,` or `]` at line 1, column 3"
+expect message("?", .one_of([("a", 1), ("a", 2)])) == "expected `a` at line 1, column 1"
+expect message("", .token("\n").map(|input| ({}, input)))
+  == "expected `\\n` at line 1, column 1"
+
+# What was missed is forgotten once something is read.
+expect message("-x", |input| (
+  (_, input) = input.optional(.nat())?
+  input.token("-")?.nat()
+)) == "expected a number at line 1, column 2"
+expect message("  x", |input| (
+  (_, input) = input.optional(.nat())?
+  input.spaces().nat()
+)) == "expected a number at line 1, column 3"
+
+# Columns count characters and lines end at a line feed.
+expect message("éé1", |input| (
+  (_, input) = input.take_while(|byte| byte >= 0x80)
+  Ok(({}, input))
+)) == "expected the end of the input at line 1, column 3"
+expect message("1\r\n\n x", |input| (
+  (_, input) = input.nat()?
+  input.spaces().nat()
+)) == "expected a number at line 3, column 2"
+
+# A choice moves on from a failure at its start alone.
+expect message("a?", |input|
+  input
+    .choose(letter_and_digit)
+    .or_else(.label(.take(2).map(|(_, after)| ("", after)), "two bytes"))
+    .result()
+) == "expected a digit at line 1, column 2"
+
+# Of two attempts, the one that read further says what is wrong.
+expect message("a?", |input|
+  input
+    .choose(.attempt(letter_and_digit))
+    .or_else(|at| at.nat().map(|(value, after)| ("${value}", after)))
+    .result()
+) == "expected a digit at line 1, column 2"
+
+# A rejection ends a choice, unless it is attempted.
+rejecting : Input -> Parsed(Nat)
+rejecting(input) -> Error(input.rejected("no"))
+
+expect message("1", |input| input.choose(rejecting).or_else(Input.nat).result())
+  == "no at line 1, column 1"
+expect parse("1", |input| input.choose(.attempt(rejecting)).or_else(Input.nat).result())
+  == Ok(1)
+
+# A repetition of a parser that reads nothing ends.
+nothing : Input -> Parsed({})
+nothing(input) -> Ok(({}, input))
+
+expect parse("", .many(nothing)) == Ok([])
+expect parse("", .many_separated(nothing, |input| Ok(input))) == Ok([{}])
+expect parse("", .many_ended(nothing, |input| Ok(input))) == Ok([{}])
+expect parse("", .chain_left(nothing, nothing, |_, _, _| {})) == Ok({})
+
+expect message("", .one_or_more(Input.nat)) == "expected a number at line 1, column 1"
+expect parse("1;2", .one_or_more_separated(Input.nat, .token(";"))) == Ok([1, 2])
+expect message("1-", .chain_left(Input.int, minus, |_, x, y| x - y))
+  == "expected an integer at line 1, column 3"
+
+expect parse("1e5", Input.f64) == Ok(100000.0)
+  & parse("-0.5E-1", Input.f64) == Ok(-0.05)
+expect message("1e", Input.f64) == "expected the end of the input at line 1, column 2"
+expect message("-", Input.f64) == "expected a number at line 1, column 1"
+expect message("1.5.2", Input.f64)
+  == "expected the end of the input at line 1, column 4"
