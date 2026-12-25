@@ -1,8 +1,8 @@
 # Parses text with small functions that combine into larger ones.
 #
-# A parser is a function from an `Input` to `Parsed(a)`: a value and the
-# input after it, or a `Failure`. Steps in a row are lines joined by `?`, so
-# only choice and repetition need a combinator:
+# A parser is a function from an `Input` to `Parsed(a)`: a value and the input
+# after it, or a `Failure`. You write a sequence as ordinary code, with `?`
+# after each step that can fail. Only choice and repetition need a combinator:
 #
 # ```ruby
 # point : Input -> Parsed({x: Int, y: Int})
@@ -15,8 +15,8 @@
 # ```
 #
 # A choice or a repetition moves on only from a parser that failed before it
-# read anything. One that fails later has found a mistake in the text, and
-# its failure is the result. Use `Input.attempt` to move on all the same.
+# read anything. A later failure is treated as a mistake in the text and becomes
+# the result. Use `Input.attempt` to move on from any failure.
 
 package {}
 
@@ -32,8 +32,8 @@ export {
   Failure,
 }
 
-# Parses the whole of a text, or returns a `ParseError` that says what was
-# expected and where.
+# Parses the whole of a text, or returns a `ParseError` with the problem and its
+# position.
 #
 # Text left over after the parser is an error.
 parse : (Str, Input -> Parsed(a)) -> Result(a, ParseError)
@@ -49,7 +49,7 @@ parse_bytes(bytes, parser) -> parser(Input.of_bytes(bytes))
   .map_error(|failure| located(failure, bytes))
 expect parse_bytes([0, 255], .take(2)) == Ok([0, 255])
 
-# Why a text could not be parsed, and where.
+# The reason that a text could not be parsed, with its line and column.
 ParseError : {problem: Problem, line: Nat, column: Nat}.(
   # Describes the error in words, with its line and column.
   message : ParseError -> Str
@@ -69,19 +69,19 @@ ParseError : {problem: Problem, line: Nat, column: Nat}.(
   # Returns whether two errors have the same problem at the same place.
   equals : (ParseError, ParseError) -> Bool
 
-  # Returns the error as Faun writes a value. See `message` for its text.
+  # Returns the error as Faun source. `message` describes it in words.
   inspect : ParseError -> Str
 )
 
-# A value and the input after it, or why there is none.
+# A value and the input after it, or the parser's `Failure`.
 Parsed(a) = Result((a, Input), Failure)
 
 # The bytes left to parse.
 #
-# An input never changes, so an earlier one is still there to parse again or
-# to report an error at.
+# An input never changes, so you can keep an earlier one, to parse from it again
+# or to report an error there.
 Input : {rest: List(U8), missed: List(Expectation)}.(
-  # Starts at the first of the bytes.
+  # Returns an input that starts at the first of the bytes.
   #
   # See also `parse`, which also requires that the parser reads them all.
   of_bytes : List(U8) -> Input
@@ -126,7 +126,8 @@ Input : {rest: List(U8), missed: List(Expectation)}.(
   # Skips the first text of the list that comes next and returns the value
   # beside it.
   #
-  # Put a longer text before one it starts with, as `<=` before `<`.
+  # Put a longer text before a shorter one that it starts with, such as `<=`
+  # before `<`.
   one_of : (Input, List((Str, a))) -> Parsed(a)
   one_of(input, choices) -> first_text(choices, input)
   expect parse("no", .one_of([("yes", True), ("no", False)])) == Ok(False)
@@ -157,7 +158,7 @@ Input : {rest: List(U8), missed: List(Expectation)}.(
   # Reads the longest run of bytes that pass the test, or fails when the first
   # does not.
   #
-  # The name says what was expected, as in `"a digit"`.
+  # The name describes the expected byte in an error, such as `"a digit"`.
   take_one_or_more : (Input, U8 -> Bool, Str) -> Parsed(List(U8))
   take_one_or_more(input, test, name) -> (
     (found, after) = input.take_while(test)
@@ -172,7 +173,7 @@ Input : {rest: List(U8), missed: List(Expectation)}.(
 
   # Reads one byte if it passes the test.
   #
-  # The name says what was expected, as in `"a digit"`.
+  # The name describes the expected byte in an error, such as `"a digit"`.
   take_if : (Input, U8 -> Bool, Str) -> Parsed(U8)
   take_if(input, test, name) -> input.rest is (
     [byte, *rest] if test(byte) then Ok((byte, of_bytes(rest)))
@@ -382,8 +383,8 @@ Input : {rest: List(U8), missed: List(Expectation)}.(
     else Error(input.expected("a country code"))
   )).map_error(.message()) == Error("expected a country code at line 1, column 1")
 
-  # Returns a failure at this input with a message of its own, for text that
-  # has the right form and is wrong.
+  # Returns a failure at this input with your own message, for text that has the
+  # right form but is wrong.
   #
   # A choice or a repetition does not move on from it.
   rejected : (Input, Str) -> Failure
@@ -418,8 +419,8 @@ Choice(a) : [Chosen(Parsed(a)), Open(Input, Failure)].(
       .result()
   ) == Ok(0)
 
-  # Returns what the first parser that could start here returned, or a failure
-  # that lists what each expected.
+  # Returns the result of the first parser that could start here, or a failure
+  # that lists what each parser expected.
   result : Choice(a) -> Parsed(a)
   result(Chosen(parsed)) -> parsed
   result(Open(_, failure)) -> Error(failure)
@@ -430,14 +431,16 @@ Choice(a) : [Chosen(Parsed(a)), Open(Input, Failure)].(
   )
 )
 
-# Why a parser failed.
+# The reason that a parser failed.
 #
 # `Input.expected` and `Input.rejected` return one, and `parse` turns it into a
 # `ParseError`.
 Failure : {problem: Problem, left: Nat, reach: Reach}
 
-# What a failed parser had read: `Reading` holds the number of bytes that were
-# left where it started. No choice moves on from `Final`.
+# How a choice or a repetition treats a failure. `Reading` holds the number of
+# bytes left at the failure, or at the parser's start after `attempt`. It moves
+# on when that is as many bytes as it started with, and never moves on from
+# `Final`.
 Reach : [Reading(Nat), Final]
 
 Problem : [Expected(List(Expectation)), Rejected(Str)].(
@@ -483,13 +486,14 @@ alternatives([*names, before, last]) -> (
 )
 alternatives(names) -> names.join(", ")
 
-# The input after some of it was skipped. What was missed at a place still
-# describes it when nothing was skipped.
+# The input moved on to `rest`. It keeps the missed expectations when nothing
+# was skipped.
 moved_to : (Input, List(U8)) -> Input
 moved_to(input, rest) ->
   if rest.size() == input.rest.size() then input else Input.of_bytes(rest)
 
-# The failure to find something, with what else was missed at this place.
+# The failure to find something, with everything else that was missed at the
+# same position.
 missing : (Input, Expectation) -> Failure
 missing(input, name) -> (
   left = input.rest.size()
@@ -506,7 +510,8 @@ has_read : (Failure, Input) -> Bool
 has_read(Failure({reach: Final, *}), _) -> True
 has_read(Failure({reach: Reading(left), *}), input) -> left < input.rest.size()
 
-# The failure further into the text, or both where they are at one place.
+# The failure further into the text, or both combined when they are at the same
+# position.
 joined : (Failure, Failure) -> Failure
 joined(first, second)
   if first.left < second.left then first
@@ -629,7 +634,7 @@ nats(input) -> (
   Ok((values, input.token("]")?))
 )
 
-# A failure names everything that could have come at its place, once.
+# An error lists everything that could have come next, without repeats.
 expect message("[1 2]", nats) == "expected `,` or `]` at line 1, column 3"
 expect message("[x]", nats) == "expected a number or `]` at line 1, column 2"
 expect message("[1,]", nats) == "expected a number at line 1, column 4"
@@ -638,7 +643,7 @@ expect message("?", .one_of([("a", 1), ("a", 2)])) == "expected `a` at line 1, c
 expect message("", .token("\n").map(|input| ({}, input)))
   == "expected `\\n` at line 1, column 1"
 
-# What was missed is forgotten once something is read.
+# Missed expectations are dropped once something is read.
 expect message("-x", |input| (
   (_, input) = input.optional(.nat())?
   input.token("-")?.nat()
@@ -658,7 +663,7 @@ expect message("1\r\n\n x", |input| (
   input.spaces().nat()
 )) == "expected a number at line 3, column 2"
 
-# A choice moves on from a failure at its start alone.
+# A choice moves on only from a failure at its start.
 expect message("a?", |input|
   input
     .choose(letter_and_digit)
@@ -666,7 +671,7 @@ expect message("a?", |input|
     .result()
 ) == "expected a digit at line 1, column 2"
 
-# Of two attempts, the one that read further says what is wrong.
+# When two attempts fail, the error comes from the one that read further.
 expect message("a?", |input|
   input
     .choose(.attempt(letter_and_digit))
@@ -683,7 +688,7 @@ expect message("1", |input| input.choose(rejecting).or_else(Input.nat).result())
 expect parse("1", |input| input.choose(.attempt(rejecting)).or_else(Input.nat).result())
   == Ok(1)
 
-# A repetition of a parser that reads nothing ends.
+# A repetition ends when its parser reads nothing.
 nothing : Input -> Parsed({})
 nothing(input) -> Ok(({}, input))
 
