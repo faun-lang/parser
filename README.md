@@ -2,7 +2,7 @@
 
 Parser combinators for [Faun](https://github.com/faun-lang/faun): small
 functions that each read a piece of text, combined into a parser for a whole
-format, with errors that say what was expected and where.
+format, with errors that give the position and what was expected.
 
 ```ruby
 import parser {parse, Input, Parsed}
@@ -32,28 +32,36 @@ API.
 
 ## Decisions
 
-- **A parser is a function, and a sequence is lines of code.** Faun passes
-  functions and never stores them, so a parser is not a value to build. `?`
-  already stops at the first failure, so there is no operator to learn for
-  sequencing, and a step can use what an earlier one read.
-- **Skipping returns the input alone.** `token` and `spaces` have no value
-  worth naming, so they chain: `input.token("(")?.spaces().int()?`.
-- **An input is a value.** An earlier one is still there to parse again,
-  which is lookahead, or to report an error at, so neither needs a
-  combinator.
-- **A choice commits once a parser has read something,** as Elm's and
-  Parsec's do. The error is then the mistake inside a group and not that no
-  group was found, and no text is read again. `attempt` opts out.
-- **An error lists all that could come next.** A repetition that ended says
-  what would have continued it, so `[1 2]` expected "`,` or `]`".
-- **`rejected` is for text of the right form that is wrong,** such as a name
-  with no value. No choice moves on from it, so its message is not lost.
-- **State is a parameter.** The calculator passes its bindings to each
-  parser that reads them, so the library needs no notion of user state.
-- **Text is bytes.** A test is of one byte, and formats that are not UTF-8
-  can be parsed too. A column still counts characters.
-- **Spaces are never skipped unasked.** Skip them after each token, as the
-  examples do, and a parser always starts at something to read.
+Faun can't store functions, so a parser is a function that you call, and you
+parse a sequence by calling one after another. `?` stops at the first failure,
+and a later step can use a value that an earlier one read.
+
+`token` and `spaces` have no useful value, so they return only the input and you
+can chain them: `input.token("(")?.spaces().int()?`.
+
+An input is an ordinary value, so you can keep an earlier one. Use it to look
+ahead, by parsing from it again, or to report an error at that position.
+
+Once a parser in a choice has read something, the other alternatives aren't
+tried, as in Elm and Parsec. If there is a mistake inside a group, the error is
+about that mistake. Use `attempt` to try the other alternatives anyway.
+
+An error lists everything that could have come next. That includes anything that
+would have continued a repetition, so for a list of numbers, `[1 2]` gives
+"expected `,` or `]`".
+
+Use `rejected` for text that has the right form but is wrong, such as a name
+with no value. A choice doesn't try other alternatives after it, so your message
+is the one shown, unless the parser is inside `attempt`.
+
+To keep state, pass it as a parameter. The calculator passes its bindings to
+each parser that reads them.
+
+Functions such as `take_while` test one byte at a time, so you can also parse
+formats that aren't UTF-8. Columns in errors still count characters.
+
+The library only skips spaces when you ask it to. Skip them after each token, as
+the examples do, and each parser starts at the next token.
 
 ## Beside Rust's winnow
 
