@@ -27,7 +27,8 @@ expect parse("(3; -4)", point).map_error(.message()) ==
 [`examples/point.fn`](examples/point.fn) is this program.
 [`examples/calculator.fn`](examples/calculator.fn) has operators, precedence
 and names, and [`examples/json.fn`](examples/json.fn) has a choice between
-many forms.
+many forms. The [documentation](https://faun-lang.github.io/parser/) lists the
+API.
 
 ## Decisions
 
