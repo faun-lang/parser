@@ -29,23 +29,6 @@ expect parse("(3; -4)", point).map_error(.message()) ==
 and names, and [`examples/json.fn`](examples/json.fn) has a choice between
 many forms.
 
-## How to add to your project
-
-Each [release](https://github.com/faun-lang/parser/releases)'s notes give the
-line to add to your package's `uses`.
-
-## Speed
-
-The same grammars, against Rust's [winnow](https://docs.rs/winnow). Less than
-1 is faster than winnow.
-
-| Program    | Instructions | Time |
-| ---------- | ------------ | ---- |
-| calculator | 0.9          | 1.0  |
-| JSON       | 1.2          | 1.4  |
-
-[`benchmarks`](benchmarks) has the programs and how to run them.
-
 ## Decisions
 
 - **A parser is a function, and a sequence is lines of code.** Faun passes
@@ -71,8 +54,30 @@ The same grammars, against Rust's [winnow](https://docs.rs/winnow). Less than
 - **Spaces are never skipped unasked.** Skip them after each token, as the
   examples do, and a parser always starts at something to read.
 
+## Beside Rust's winnow
+
+The time this library takes as a multiple of the time the same grammar takes
+with [winnow](https://docs.rs/winnow), so below 1 is faster. The
+[benchmarks](https://github.com/faun-lang/benchmarks) repository has the
+programs, in `libraries/parser`. Rust is built with link-time optimization.
+
+| Case                | Faun / Rust |
+| ------------------- | ----------- |
+| Lines of arithmetic | 1.1x        |
+| A JSON document     | 1.3x        |
+
+## How to add to your project
+
+Each [release](https://github.com/faun-lang/parser/releases)'s notes give the
+line to add to your package's `uses`.
+
 ## Releasing
 
 Push a version tag. The release workflow tests the library, bundles it,
-publishes the bundle on the tag's release, and publishes the documentation
-that `faun docs` writes to GitHub Pages.
+publishes the bundle on the tag's release, and publishes the documentation to
+GitHub Pages. A breaking change raises the minor version, and anything else the
+patch version.
+
+## License
+
+[Zero-Clause BSD](LICENSE), as Faun is.
